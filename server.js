@@ -2,11 +2,12 @@ const http = require('http');
 const PORT = process.env.PORT || 3000;
 const TOKEN = process.env.PACHAT_TOKEN || '';
 const MCP_URL = process.env.PACHAT_MCP_URL || 'https://pachat.ai/mcp';
-const INTERVAL_MS = 5000;
-const OFFSET_MS = 2500; // offset 2.5s from Uppcoder (polls on 5s boundaries)
-let state = { ok: false, unread: null, groups: null, lastPollAt: null, lastSuccessAt: null, error: 'not polled yet', polls: 0 };
+const MARKER = 'pachat-poller-marker-20270101-webhook60';
+const FALLBACK_MS = 60000;
+let state = { ok: false, unread: null, groups: null, webhookCount: 0, lastWebhookAt: null, fallbackPolls: 0, webhookPolls: 0, lastPollAt: null, lastSuccessAt: null, lastSource: null, error: 'not polled yet', startedAt: new Date().toISOString() };
 let sessionId = null;
 let rpcId = 0;
+let polling = false;
 function parseBody(text) {
   text = (text || '').trim();
   if (!text) return null;
@@ -33,7 +34,7 @@ async function rpc(method, params, isNotification) {
 }
 async function ensureSession() {
   if (sessionId) return;
-  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'pachat-poller', version: '1.0.0' } });
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'pachat-poller-marker', version: '2.0.0' } });
   try { await rpc('notifications/initialized', {}, true); } catch (e) {}
 }
 function sumUnread(node, depth) {
@@ -41,7 +42,8 @@ function sumUnread(node, depth) {
   if (Array.isArray(node)) return node.reduce((a, x) => a + sumUnread(x, depth + 1), 0);
   if (typeof node === 'object') {
     let total = 0;
-    for (const [k, v] of Object.entries(node)) {
+    for (const pair of Object.entries(node)) {
+      const k = pair[0]; const v = pair[1];
       if (/unread/i.test(k) && typeof v === 'number') total += v;
       else total += sumUnread(v, depth + 1);
     }
@@ -60,11 +62,14 @@ function extractGroups(result) {
   }
   return result;
 }
-async function poll() {
-  state.polls++;
+async function poll(source) {
+  if (polling) return;
+  polling = true;
   state.lastPollAt = new Date().toISOString();
-  if (!TOKEN) { state.ok = false; state.error = 'PACHAT_TOKEN env var not set'; return; }
+  state.lastSource = source;
+  if (source === 'webhook') state.webhookPolls++; else state.fallbackPolls++;
   try {
+    if (!TOKEN) { state.ok = false; state.error = 'PACHAT_TOKEN env var not set'; return; }
     await ensureSession();
     let data;
     try {
@@ -83,25 +88,62 @@ async function poll() {
   } catch (e) {
     state.ok = false;
     state.error = String(e && e.message || e).slice(0, 300);
+  } finally {
+    polling = false;
   }
 }
-function schedule() {
-  const now = Date.now();
-  const next = Math.ceil((now - OFFSET_MS) / INTERVAL_MS) * INTERVAL_MS + OFFSET_MS;
-  setTimeout(async () => { await poll(); schedule(); }, Math.max(0, next - now));
+function statusObject() {
+  return { service: 'pachat-poller', marker: MARKER, mode: 'webhook-count+60s-fallback', fallbackMs: FALLBACK_MS, ...state };
 }
-schedule();
+setInterval(() => { poll('fallback'); }, FALLBACK_MS);
+poll('fallback');
 const server = http.createServer((req, res) => {
-  if (req.url === '/status' || req.url === '/status.json') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ service: 'pachat-poller', intervalMs: INTERVAL_MS, offsetMs: OFFSET_MS, ...state }, null, 2));
+  let pathname = '/';
+  try { pathname = new URL(req.url, 'http://localhost').pathname; } catch (e) {}
+  if (pathname === '/marker') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(MARKER + '\n' + JSON.stringify(statusObject(), null, 2) + '\n');
     return;
   }
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><title>Pachat Poller Status</title><h1>Pachat Poller Status</h1>' +
+  if (pathname === '/marker.json' || pathname === '/status' || pathname === '/status.json') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(statusObject(), null, 2));
+    return;
+  }
+  if (pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, marker: MARKER }));
+    return;
+  }
+  if (pathname === '/webhook' || pathname.startsWith('/webhook/')) {
+    if (req.method !== 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, marker: MARKER, webhookCount: state.webhookCount, hint: 'POST here to count a webhook' }));
+      return;
+    }
+    let raw = '';
+    req.on('data', chunk => { if (raw.length < 65536) raw += chunk; });
+    req.on('end', () => {
+      state.webhookCount++;
+      state.lastWebhookAt = new Date().toISOString();
+      try {
+        const payload = JSON.parse(raw || '{}');
+        if (payload && typeof payload.unread === 'number') state.unread = payload.unread;
+      } catch (e) {}
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, marker: MARKER, webhookCount: state.webhookCount }));
+      poll('webhook');
+    });
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end('<!doctype html><html><head><title>Pachat Poller Marker</title></head><body><h1>Pachat Poller Marker</h1>' +
+    '<p>Marker: ' + MARKER + '</p>' +
     '<p>OK: ' + state.ok + '</p><p>Unread: ' + state.unread + '</p><p>Groups: ' + state.groups + '</p>' +
-    '<p>Last poll: ' + state.lastPollAt + '</p><p>Last success: ' + state.lastSuccessAt + '</p>' +
-    '<p>Polls: ' + state.polls + ' (every 5s, offset +2.5s)</p><p>Error: ' + (state.error || '-') + '</p>' +
-    '<p><a href="/status">/status JSON</a></p>');
+    '<p>Webhook count: ' + state.webhookCount + '</p><p>Last webhook: ' + (state.lastWebhookAt || '-') + '</p>' +
+    '<p>Fallback polls: ' + state.fallbackPolls + ' (every 60s)</p><p>Webhook polls: ' + state.webhookPolls + '</p>' +
+    '<p>Last poll: ' + state.lastPollAt + ' (' + (state.lastSource || '-') + ')</p><p>Last success: ' + state.lastSuccessAt + '</p>' +
+    '<p>Error: ' + (state.error || '-') + '</p>' +
+    '<p><a href="/marker">/marker</a> | <a href="/status">status JSON</a></p></body></html>');
 });
-server.listen(PORT, '0.0.0.0', () => console.log('pachat-poller listening on ' + PORT));
+server.listen(PORT, '0.0.0.0', () => console.log('pachat-poller marker listening on ' + PORT));
